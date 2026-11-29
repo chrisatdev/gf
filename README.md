@@ -49,6 +49,34 @@ gf -p -M "feat(auth): add JWT validation"
 gf -p --only-push           # push without creating a PR/MR
 ```
 
+The generated commit body lists every staged file as a Markdown item with its
+line stats, so it renders with line breaks on GitLab/GitHub:
+
+```text
+feat(auth): update auth.go and jwt.go
+
+- modify: internal/auth/auth.go (+10 -2)
+- add: internal/auth/jwt.go (+40 -0)
+```
+
+The same file list is added under the entry in `CHANGELOG.md`:
+
+```markdown
+- feat(auth): update auth.go and jwt.go
+  - modify: internal/auth/auth.go (+10 -2)
+  - add: internal/auth/jwt.go (+40 -0)
+```
+
+### Review changes
+
+```bash
+gf -d                       # summary per file + colored patch (staged, unstaged and untracked)
+gf -d src/handler.go        # limit to specific paths
+```
+
+Shows a header with totals, one row per file (status, path, `+added -deleted`),
+then the full patch through git's pager (respects `core.pager`, e.g. delta).
+
 ### Interactive commit wizard
 
 ```bash

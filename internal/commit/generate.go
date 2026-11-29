@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+
+	"github.com/chrisatdev/gf/internal/changes"
 )
 
 // CommitMessage holds the parsed parts of a conventional commit.
@@ -31,24 +33,23 @@ func (m CommitMessage) String() string {
 	return header + "\n\n" + strings.Join(m.Body, "\n")
 }
 
-// InferFromBranch builds a CommitMessage from a branch name and the output of
-// git status --porcelain.
-func InferFromBranch(branch, porcelain string) CommitMessage {
+// Infer builds a CommitMessage from a branch name and the staged changes.
+func Infer(branch string, files []changes.File) CommitMessage {
 	return CommitMessage{
-		Type:        InferType(branch, porcelain),
+		Type:        InferType(branch, files),
 		Scope:       InferScope(branch),
-		Description: inferDescription(porcelain),
-		Body:        BuildBody(porcelain),
+		Description: inferDescription(files),
+		Body:        BuildBody(files),
 	}
 }
 
 // InferType returns the conventional commit type.
 // Priority: docs-only > test-only > branch prefix > chore fallback.
-func InferType(branch, porcelain string) string {
-	if isDocsOnly(porcelain) {
+func InferType(branch string, files []changes.File) string {
+	if allMatch(files, isDocFile) {
 		return "docs"
 	}
-	if isTestOnly(porcelain) {
+	if allMatch(files, isTestFile) {
 		return "test"
 	}
 	for _, p := range branchPrefixes {
@@ -73,38 +74,15 @@ func InferScope(branch string) string {
 	return scope
 }
 
-// BuildBody parses git status --porcelain lines into conventional body lines.
+// BuildBody renders one Markdown list item per changed file so the body keeps
+// its line breaks when rendered by GitLab/GitHub:
 //
-//	A  path       → "add: path"
-//	M  path       → "modify: path"
-//	D  path       → "remove: path"
-//	R  old -> new → "rename: old -> new"
-func BuildBody(porcelain string) []string {
-	var lines []string
-	for _, raw := range strings.Split(porcelain, "\n") {
-		raw = strings.TrimRight(raw, "\r")
-		if len(raw) < 3 {
-			continue
-		}
-		xy := raw[:2]
-		rest := strings.TrimSpace(raw[2:])
-		if rest == "" {
-			continue
-		}
-		s := primaryStatus(xy)
-		if s == ' ' || s == '?' || s == '!' {
-			continue
-		}
-		switch s {
-		case 'A':
-			lines = append(lines, "add: "+rest)
-		case 'M':
-			lines = append(lines, "modify: "+rest)
-		case 'D':
-			lines = append(lines, "remove: "+rest)
-		case 'R':
-			lines = append(lines, "rename: "+rest)
-		}
+//   - modify: internal/push/push.go (+10 -2)
+//   - rename: old.go -> new.go (+0 -0)
+func BuildBody(files []changes.File) []string {
+	lines := make([]string, 0, len(files))
+	for _, label := range changes.Labels(files) {
+		lines = append(lines, "- "+label)
 	}
 	return lines
 }
@@ -120,62 +98,6 @@ var branchPrefixes = []struct {
 	{"fix/", "fix"},
 	{"iss/", "fix"},
 	{"task/", "chore"},
-}
-
-// primaryStatus returns the effective status character from an XY pair.
-// Index status (X) is preferred; falls back to worktree status (Y).
-func primaryStatus(xy string) byte {
-	if len(xy) == 0 {
-		return ' '
-	}
-	if xy[0] != ' ' {
-		return xy[0]
-	}
-	if len(xy) > 1 {
-		return xy[1]
-	}
-	return ' '
-}
-
-// pathsFromPorcelain extracts the affected file paths from porcelain output.
-// For renames, returns the new (destination) path.
-func pathsFromPorcelain(porcelain string) []string {
-	var paths []string
-	for _, raw := range strings.Split(porcelain, "\n") {
-		raw = strings.TrimRight(raw, "\r")
-		if len(raw) < 3 {
-			continue
-		}
-		xy := raw[:2]
-		rest := strings.TrimSpace(raw[2:])
-		if rest == "" {
-			continue
-		}
-		s := primaryStatus(xy)
-		if s == ' ' || s == '?' || s == '!' {
-			continue
-		}
-		if strings.Contains(rest, " -> ") {
-			parts := strings.SplitN(rest, " -> ", 2)
-			rest = strings.TrimSpace(parts[1])
-		}
-		paths = append(paths, rest)
-	}
-	return paths
-}
-
-// isDocsOnly reports whether every changed file is a documentation file.
-func isDocsOnly(porcelain string) bool {
-	paths := pathsFromPorcelain(porcelain)
-	if len(paths) == 0 {
-		return false
-	}
-	for _, p := range paths {
-		if !isDocFile(p) {
-			return false
-		}
-	}
-	return true
 }
 
 // isDocFile reports whether path is a documentation file.
@@ -215,72 +137,69 @@ func isDocFile(path string) bool {
 	return false
 }
 
-// isTestOnly reports whether every changed file is a Go test file.
-func isTestOnly(porcelain string) bool {
-	paths := pathsFromPorcelain(porcelain)
-	if len(paths) == 0 {
-		return false
-	}
-	for _, p := range paths {
-		if !isTestFile(p) {
-			return false
-		}
-	}
-	return true
-}
-
 // isTestFile reports whether path is a Go test file.
 func isTestFile(path string) bool {
 	base := filepath.Base(path)
 	return strings.HasSuffix(base, "_test.go") || strings.HasPrefix(base, "test_")
 }
 
-// inferDescription builds a short human-readable description from porcelain.
+// allMatch reports whether files is non-empty and every path satisfies pred.
+func allMatch(files []changes.File, pred func(string) bool) bool {
+	if len(files) == 0 {
+		return false
+	}
+	for _, f := range files {
+		if !pred(f.Path) {
+			return false
+		}
+	}
+	return true
+}
+
+// maxDescriptionLen keeps the commit header readable.
+const maxDescriptionLen = 50
+
+// inferDescription builds a short human-readable description naming the files:
 //
-//	1 file  → "add <base>", "remove <base>", or "update <base>"
-//	N files → "update N files"
-func inferDescription(porcelain string) string {
-	type fileChange struct {
-		status byte
-		path   string
-	}
-	var changes []fileChange
-
-	for _, raw := range strings.Split(porcelain, "\n") {
-		raw = strings.TrimRight(raw, "\r")
-		if len(raw) < 3 {
-			continue
-		}
-		xy := raw[:2]
-		rest := strings.TrimSpace(raw[2:])
-		if rest == "" {
-			continue
-		}
-		s := primaryStatus(xy)
-		if s == ' ' || s == '?' || s == '!' {
-			continue
-		}
-		p := rest
-		if strings.Contains(rest, " -> ") {
-			parts := strings.SplitN(rest, " -> ", 2)
-			p = strings.TrimSpace(parts[1])
-		}
-		changes = append(changes, fileChange{status: s, path: p})
-	}
-
-	if len(changes) == 0 {
+//	1 file   → "add <base>", "remove <base>", "rename <base>" or "update <base>"
+//	2 files  → "update a.go and b.go"
+//	3 files  → "update a.go, b.go and c.go"
+//	N files  → "update a.go, b.go and N-2 more files"
+//
+// Falls back to "update N files" when the names would make it too long.
+func inferDescription(files []changes.File) string {
+	switch len(files) {
+	case 0:
 		return "update files"
-	}
-	if len(changes) == 1 {
-		base := filepath.Base(changes[0].path)
-		switch changes[0].status {
+	case 1:
+		base := filepath.Base(files[0].Path)
+		switch files[0].Status {
 		case 'A':
 			return "add " + base
 		case 'D':
 			return "remove " + base
+		case 'R':
+			return "rename " + base
 		default:
 			return "update " + base
 		}
 	}
-	return fmt.Sprintf("update %d files", len(changes))
+
+	names := make([]string, len(files))
+	for i, f := range files {
+		names[i] = filepath.Base(f.Path)
+	}
+	var desc string
+	switch {
+	case len(names) == 2:
+		desc = "update " + names[0] + " and " + names[1]
+	case len(names) == 3:
+		desc = "update " + names[0] + ", " + names[1] + " and " + names[2]
+	default:
+		desc = fmt.Sprintf("update %s, %s and %d more files", names[0], names[1], len(names)-2)
+	}
+	if len(desc) > maxDescriptionLen {
+		return fmt.Sprintf("update %d files", len(files))
+	}
+	return desc
 }

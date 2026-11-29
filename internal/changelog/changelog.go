@@ -17,10 +17,16 @@ func EnsureExists(path string) error {
 	return os.WriteFile(path, []byte("# Changelog\n"), 0644)
 }
 
-// Prepend adds entry (without the leading "- ") under today's date section.
+// Prepend adds entry (without the leading "- ") under today's date section,
+// followed by one nested item per detail line:
+//
+//   - feat(auth): update a.go and b.go
+//   - modify: a.go (+10 -2)
+//   - add: b.go (+40 -0)
+//
 // Creates the file if it does not exist. Deduplicates exact duplicate entries
-// within the same date section.
-func Prepend(path, entry string) error {
+// (including their details) within the same date section.
+func Prepend(path, entry string, details ...string) error {
 	if err := EnsureExists(path); err != nil {
 		return fmt.Errorf("gf changelog: %w", err)
 	}
@@ -29,7 +35,11 @@ func Prepend(path, entry string) error {
 		return fmt.Errorf("gf changelog: %w", err)
 	}
 	today := time.Now().Format("2006-01-02")
-	updated := insertEntry(string(data), today, "- "+entry)
+	block := []string{"- " + entry}
+	for _, d := range details {
+		block = append(block, "  - "+d)
+	}
+	updated := insertEntry(string(data), today, block)
 	return os.WriteFile(path, []byte(updated), 0644)
 }
 
@@ -54,12 +64,13 @@ func MergeConflict(path string) error {
 
 // --- internal helpers ---
 
-// insertEntry inserts entryLine into the changelog content under the given date
+// insertEntry inserts the entry block (first line "- …", then indented
+// detail lines) into the changelog content under the given date
 // section header ("## YYYY-MM-DD"). When today's section already exists, the
 // entry is placed at the top of its entry list. When it does not exist, a new
-// section is inserted right after "# Changelog". Duplicate entry lines within
+// section is inserted right after "# Changelog". Duplicate entry blocks within
 // the same date section are silently dropped.
-func insertEntry(content, today, entryLine string) string {
+func insertEntry(content, today string, block []string) string {
 	content = strings.ReplaceAll(content, "\r\n", "\n")
 	lines := strings.Split(content, "\n")
 
@@ -86,15 +97,15 @@ func insertEntry(content, today, entryLine string) string {
 			if strings.HasPrefix(lines[k], "## ") {
 				break // next section boundary
 			}
-			if lines[k] == entryLine {
+			if hasBlockAt(lines, k, block) {
 				// Exact duplicate — return content unchanged.
 				return strings.Join(append(lines, ""), "\n")
 			}
 		}
 		// Insert at j (top of the entry list, below the optional blank line).
-		out := make([]string, 0, len(lines)+2)
+		out := make([]string, 0, len(lines)+len(block)+1)
 		out = append(out, lines[:j]...)
-		out = append(out, entryLine)
+		out = append(out, block...)
 		out = append(out, lines[j:]...)
 		out = append(out, "")
 		return strings.Join(out, "\n")
@@ -105,7 +116,7 @@ func insertEntry(content, today, entryLine string) string {
 		if line != "# Changelog" {
 			continue
 		}
-		newSec := []string{"", todayHeader, "", entryLine}
+		newSec := append([]string{"", todayHeader, ""}, block...)
 		out := make([]string, 0, len(lines)+len(newSec)+1)
 		out = append(out, lines[:i+1]...)
 		out = append(out, newSec...)
@@ -115,16 +126,38 @@ func insertEntry(content, today, entryLine string) string {
 	}
 
 	// No "# Changelog" header at all: create the file content from scratch.
-	return "# Changelog\n\n" + todayHeader + "\n\n" + entryLine + "\n"
+	return "# Changelog\n\n" + todayHeader + "\n\n" + strings.Join(block, "\n") + "\n"
 }
 
-// section represents a dated changelog section with its entries.
+// hasBlockAt reports whether lines[k:] starts with exactly the entry block,
+// with no further detail lines of the same entry after it.
+func hasBlockAt(lines []string, k int, block []string) bool {
+	if k+len(block) > len(lines) {
+		return false
+	}
+	for i, b := range block {
+		if lines[k+i] != b {
+			return false
+		}
+	}
+	next := k + len(block)
+	return next >= len(lines) || !isDetailLine(lines[next])
+}
+
+// isDetailLine reports whether line continues the previous entry (indented).
+func isDetailLine(line string) bool {
+	return strings.HasPrefix(line, "  ") && strings.TrimSpace(line) != ""
+}
+
+// section represents a dated changelog section with its entries. Each entry
+// is the "- …" line plus any indented detail lines, joined by newlines.
 type section struct {
 	date    string
 	entries []string
 }
 
-// parseSections extracts ## YYYY-MM-DD sections and their "- …" entries.
+// parseSections extracts ## YYYY-MM-DD sections and their "- …" entries,
+// keeping indented detail lines attached to their entry.
 func parseSections(text string) []section {
 	var result []section
 	var cur *section
@@ -135,6 +168,8 @@ func parseSections(text string) []section {
 			cur = &result[len(result)-1]
 		} else if cur != nil && strings.HasPrefix(line, "- ") {
 			cur.entries = append(cur.entries, line)
+		} else if cur != nil && len(cur.entries) > 0 && isDetailLine(line) {
+			cur.entries[len(cur.entries)-1] += "\n" + line
 		}
 	}
 	return result

@@ -280,3 +280,68 @@ func TestMergeConflict_noopWhenNoMarkers(t *testing.T) {
 		t.Errorf("MergeConflict modified clean file\ngot:  %q\nwant: %q", got, original)
 	}
 }
+
+// --- details ---
+
+func TestPrepend_writesNestedDetails(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "CHANGELOG.md")
+	writeFile(t, path, "# Changelog\n")
+
+	err := changelog.Prepend(path, "feat(x): update a.go and b.go",
+		"modify: a.go (+10 -2)", "add: b.go (+40 -0)")
+	if err != nil {
+		t.Fatalf("Prepend: %v", err)
+	}
+
+	want := "# Changelog\n\n## " + today() + "\n\n" +
+		"- feat(x): update a.go and b.go\n" +
+		"  - modify: a.go (+10 -2)\n" +
+		"  - add: b.go (+40 -0)\n"
+	if got := readFile(t, path); got != want {
+		t.Errorf("got:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+func TestPrepend_sameHeaderDifferentDetailsIsNotDuplicate(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "CHANGELOG.md")
+	writeFile(t, path, "# Changelog\n")
+
+	_ = changelog.Prepend(path, "chore: update 2 files", "modify: a.go (+1 -0)")
+	_ = changelog.Prepend(path, "chore: update 2 files", "modify: b.go (+1 -0)")
+	_ = changelog.Prepend(path, "chore: update 2 files", "modify: b.go (+1 -0)")
+
+	got := readFile(t, path)
+	if c := strings.Count(got, "- chore: update 2 files"); c != 2 {
+		t.Errorf("found %d entries, want 2\n%s", c, got)
+	}
+}
+
+func TestMergeConflict_keepsDetailsWithTheirEntry(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "CHANGELOG.md")
+
+	conflictContent := "# Changelog\n\n" +
+		"<<<<<<< HEAD\n" +
+		"## 2026-07-13\n\n" +
+		"- feat: ours\n  - modify: a.go (+1 -0)\n" +
+		"=======\n" +
+		"## 2026-07-13\n\n" +
+		"- feat: theirs\n  - add: b.go (+2 -0)\n" +
+		">>>>>>> branch\n"
+	writeFile(t, path, conflictContent)
+
+	if err := changelog.MergeConflict(path); err != nil {
+		t.Fatalf("MergeConflict: %v", err)
+	}
+	got := readFile(t, path)
+	for _, want := range []string{
+		"- feat: ours\n  - modify: a.go (+1 -0)\n",
+		"- feat: theirs\n  - add: b.go (+2 -0)\n",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing block %q in:\n%s", want, got)
+		}
+	}
+}

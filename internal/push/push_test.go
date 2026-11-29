@@ -65,12 +65,25 @@ func overrideChangelog(t *testing.T) *[][]string {
 	t.Helper()
 	var calls [][]string
 	orig := prependChangelog
-	prependChangelog = func(path, entry string) error {
-		calls = append(calls, []string{path, entry})
+	prependChangelog = func(path, entry string, details ...string) error {
+		calls = append(calls, append([]string{path, entry}, details...))
 		return nil
 	}
 	t.Cleanup(func() { prependChangelog = orig })
 	return &calls
+}
+
+// stagedDiff fakes `git diff -z -M --name-status|--numstat --cached`.
+func stagedDiff(nameStatus, numstat string) func(...string) (string, error) {
+	return func(args ...string) (string, error) {
+		if len(args) >= 4 && args[0] == "diff" {
+			if args[3] == "--name-status" {
+				return nameStatus, nil
+			}
+			return numstat, nil
+		}
+		return "", nil
+	}
 }
 
 func gitLabCfg() *config.Config {
@@ -145,12 +158,10 @@ func TestExecute_DirtyGeneratedMessage_GitLab(t *testing.T) {
 		Branch:  "feat/myfeature",
 		IsDirty: true,
 	})
-	overrideGitOutput(t, func(args ...string) (string, error) {
-		if len(args) >= 2 && args[0] == "status" && args[1] == "--porcelain" {
-			return "M  internal/foo/foo.go\n", nil
-		}
-		return "", nil
-	})
+	overrideGitOutput(t, stagedDiff(
+		"M\x00internal/foo/foo.go\x00A\x00internal/foo/new.go\x00",
+		"10\t2\tinternal/foo/foo.go\x0040\t0\tinternal/foo/new.go\x00",
+	))
 	gitCalls := overrideGitRun(t)
 	clCalls := overrideChangelog(t)
 	mock := &mockPlatform{name: "gitlab"}
@@ -164,19 +175,30 @@ func TestExecute_DirtyGeneratedMessage_GitLab(t *testing.T) {
 	if len(*clCalls) == 0 {
 		t.Fatal("expected changelog.Prepend to be called")
 	}
-	if (*clCalls)[0][0] != "CHANGELOG.md" {
-		t.Errorf("changelog path = %q, want CHANGELOG.md", (*clCalls)[0][0])
+	wantCL := []string{
+		"CHANGELOG.md",
+		"feat(myfeature): update foo.go and new.go",
+		"modify: internal/foo/foo.go (+10 -2)",
+		"add: internal/foo/new.go (+40 -0)",
+	}
+	if strings.Join((*clCalls)[0], "|") != strings.Join(wantCL, "|") {
+		t.Errorf("changelog call = %q, want %q", (*clCalls)[0], wantCL)
 	}
 
-	// Must see git add then git commit.
-	if len(*gitCalls) < 2 {
-		t.Fatalf("expected at least 2 git calls, got %d: %v", len(*gitCalls), *gitCalls)
+	// git add --all, then git add CHANGELOG.md, then commit with a list body.
+	wantGit := [][]string{
+		{"add", "--all"},
+		{"add", "CHANGELOG.md"},
+		{"commit", "-m", "feat(myfeature): update foo.go and new.go", "-m",
+			"- modify: internal/foo/foo.go (+10 -2)\n- add: internal/foo/new.go (+40 -0)"},
 	}
-	if (*gitCalls)[0][0] != "add" {
-		t.Errorf("first git call should be 'add', got %q", (*gitCalls)[0][0])
+	if len(*gitCalls) != len(wantGit) {
+		t.Fatalf("git calls = %q, want %q", *gitCalls, wantGit)
 	}
-	if (*gitCalls)[1][0] != "commit" {
-		t.Errorf("second git call should be 'commit', got %q", (*gitCalls)[1][0])
+	for i := range wantGit {
+		if strings.Join((*gitCalls)[i], "|") != strings.Join(wantGit[i], "|") {
+			t.Errorf("git call %d = %q, want %q", i, (*gitCalls)[i], wantGit[i])
+		}
 	}
 
 	// Platform push called.
@@ -193,9 +215,7 @@ func TestExecute_DirtyExplicitMessage_GitHub(t *testing.T) {
 		Branch:  "feat/myfeature",
 		IsDirty: true,
 	})
-	overrideGitOutput(t, func(args ...string) (string, error) {
-		return "", nil
-	})
+	overrideGitOutput(t, stagedDiff("M\x00login.go\x00", "3\t1\tlogin.go\x00"))
 	gitCalls := overrideGitRun(t)
 	clCalls := overrideChangelog(t)
 	mock := &mockPlatform{name: "github"}
@@ -212,12 +232,15 @@ func TestExecute_DirtyExplicitMessage_GitHub(t *testing.T) {
 	if (*clCalls)[0][1] != "add login page" {
 		t.Errorf("changelog entry = %q, want 'add login page'", (*clCalls)[0][1])
 	}
+	if len((*clCalls)[0]) != 3 || (*clCalls)[0][2] != "modify: login.go (+3 -1)" {
+		t.Errorf("changelog details = %q, want [modify: login.go (+3 -1)]", (*clCalls)[0][2:])
+	}
 
 	// Commit -m should carry the explicit message.
-	if len(*gitCalls) < 2 {
-		t.Fatalf("expected at least 2 git calls, got %d", len(*gitCalls))
+	if len(*gitCalls) != 3 {
+		t.Fatalf("expected 3 git calls, got %d: %q", len(*gitCalls), *gitCalls)
 	}
-	commitCall := (*gitCalls)[1]
+	commitCall := (*gitCalls)[2]
 	if commitCall[0] != "commit" || len(commitCall) < 3 || commitCall[2] != "add login page" {
 		t.Errorf("commit args = %v, expected ['commit', '-m', 'add login page']", commitCall)
 	}
@@ -266,12 +289,7 @@ func TestExecute_DirtyNoUpstream(t *testing.T) {
 		IsDirty:     true,
 		HasUpstream: false, // no remote tracking branch yet
 	})
-	overrideGitOutput(t, func(args ...string) (string, error) {
-		if len(args) >= 2 && args[0] == "status" {
-			return "A  new_file.go\n", nil
-		}
-		return "", nil
-	})
+	overrideGitOutput(t, stagedDiff("A\x00new_file.go\x00", "1\t0\tnew_file.go\x00"))
 	overrideGitRun(t)
 	overrideChangelog(t)
 	mock := &mockPlatform{name: "noop"}

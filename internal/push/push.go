@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/chrisatdev/gf/internal/changelog"
+	"github.com/chrisatdev/gf/internal/changes"
 	"github.com/chrisatdev/gf/internal/commit"
 	"github.com/chrisatdev/gf/internal/config"
 	"github.com/chrisatdev/gf/internal/gitexec"
@@ -25,7 +26,10 @@ var (
 	gitRun           = gitexec.Run
 	newPlatform      = platform.New
 	prependChangelog = changelog.Prepend
+	stagedChanges    = changes.Staged
 )
+
+const changelogPath = "CHANGELOG.md"
 
 // Execute runs the push state machine.
 //
@@ -84,25 +88,30 @@ func Execute(cfg *config.Config, opts Options) error {
 }
 
 // prepareCommit stages files, prepends the changelog, and commits for a dirty
-// working tree. The changelog is updated BEFORE git-add so it is folded into
-// the main commit — no separate "docs: update changelog" commit is created.
+// working tree. Files are staged first so the commit body and changelog
+// describe exactly what gets committed (including new files). The changelog is
+// then staged too, so it is folded into the same commit.
 //
 // Returns the commit title (used as MR/PR title on the platform).
 func prepareCommit(branch string, opts Options) (string, error) {
+	if err := gitRun("add", "--all"); err != nil {
+		return "", fmt.Errorf("gf push: %w", err)
+	}
+
+	files, err := stagedChanges(gitOutput)
+	if err != nil {
+		return "", fmt.Errorf("gf push: %w", err)
+	}
+
 	var (
 		mrTitle    string
 		commitArgs []string
 	)
-
 	if opts.Message != "" {
 		mrTitle = opts.Message
 		commitArgs = []string{"commit", "-m", mrTitle}
 	} else {
-		porcelain, err := gitOutput("status", "--porcelain")
-		if err != nil {
-			return "", fmt.Errorf("gf push: %w", err)
-		}
-		msg := commit.InferFromBranch(branch, porcelain)
+		msg := commit.Infer(branch, files)
 		mrTitle = commitHeader(msg)
 		commitArgs = []string{"commit", "-m", mrTitle}
 		if body := strings.Join(msg.Body, "\n"); body != "" {
@@ -110,13 +119,10 @@ func prepareCommit(branch string, opts Options) (string, error) {
 		}
 	}
 
-	// Prepend changelog BEFORE staging so that it is included in git add --all.
-	if err := prependChangelog("CHANGELOG.md", mrTitle); err != nil {
+	if err := prependChangelog(changelogPath, mrTitle, changes.Labels(files)...); err != nil {
 		return "", fmt.Errorf("gf push: %w", err)
 	}
-
-	// Stage all files (source changes + CHANGELOG.md).
-	if err := gitRun("add", "--all"); err != nil {
+	if err := gitRun("add", changelogPath); err != nil {
 		return "", fmt.Errorf("gf push: %w", err)
 	}
 
