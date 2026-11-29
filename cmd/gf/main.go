@@ -10,6 +10,7 @@ import (
 	"github.com/chrisatdev/gf/internal/add"
 	"github.com/chrisatdev/gf/internal/commit"
 	"github.com/chrisatdev/gf/internal/config"
+	"github.com/chrisatdev/gf/internal/diffview"
 	"github.com/chrisatdev/gf/internal/finish"
 	"github.com/chrisatdev/gf/internal/initcmd"
 	"github.com/chrisatdev/gf/internal/merge"
@@ -38,6 +39,7 @@ var (
 	flagVersion  bool
 	flagConfig   bool
 	flagPull     bool
+	flagDiff     bool
 	flagMessage  string
 	flagOnlyPush bool
 	flagFeature  string
@@ -69,6 +71,7 @@ func init() {
 	rootCmd.Flags().BoolVarP(&flagVersion, "version", "v", false, "print gf version")
 	rootCmd.Flags().BoolVarP(&flagConfig, "config", "c", false, "print current gf configuration")
 	rootCmd.Flags().BoolVarP(&flagPull, "pull", "P", false, "pull current branch from origin")
+	rootCmd.Flags().BoolVarP(&flagDiff, "diff", "d", false, "show uncommitted changes: per-file summary + colored patch")
 	rootCmd.Flags().StringVarP(&flagMessage, "message", "M", "", "commit message (use with -p or commit)")
 	rootCmd.Flags().BoolVar(&flagOnlyPush, "only-push", false, "push without opening PR/MR (use with -p)")
 	rootCmd.Flags().StringVarP(&flagFeature, "feature", "f", "", "create feature branch  feat/NAME  (use with -s)")
@@ -100,6 +103,7 @@ Flags:
     -c, --config                  Print current gf configuration
     -i, --init                    Initialize gf config in current repo
     -S, --status                  Show git status
+    -d, --diff [paths]            Show uncommitted changes: per-file summary + colored patch
     -P, --pull                    Pull current branch from origin
     -u, --update                  Self-update gf binary
 
@@ -177,6 +181,8 @@ func dispatch(cmd *cobra.Command, args []string) error {
 		return runConfig()
 	case flagPull:
 		return runPull()
+	case flagDiff:
+		return runDiff(args)
 	case flagTag != "":
 		return runTag()
 	default:
@@ -225,6 +231,14 @@ func runStart(args []string) error {
 		os.Exit(1)
 	}
 	if err := start.Execute(cfg, branchType, name); err != nil {
+		fmt.Fprintln(os.Stderr, err.Error())
+		os.Exit(1)
+	}
+	return nil
+}
+
+func runDiff(args []string) error {
+	if err := diffview.Execute(diffview.Options{Paths: args}); err != nil {
 		fmt.Fprintln(os.Stderr, err.Error())
 		os.Exit(1)
 	}
